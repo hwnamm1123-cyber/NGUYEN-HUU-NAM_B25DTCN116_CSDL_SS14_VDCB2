@@ -167,42 +167,113 @@ INSERT INTO Wallets (patient_id, balance, status) VALUES
 (2, 50000.00, 'Active'),     -- Test Case 3: Cháy ví (Chỉ có 50k, không đủ khám 200k)
 (3, 1000000.00, 'Inactive'); -- Test Case 2: Nhiều tiền nhưng thẻ bị khóa
 
-
 DELIMITER //
-CREATE TRIGGER PreventStatusRevert
-BEFORE UPDATE ON Appointments
-FOR EACH ROW
+
+CREATE PROCEDURE PayHospitalFee(IN p_patient_id INT, IN p_amount DECIMAL(18,2))
 BEGIN
--- Lôi logic: Dùng NEW thay vì OLD khiến toàn bộ hệ thông bị "tê liệt"
-	IF NEW.status = 'Completed' THEN
-		SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Lôi: Không được phép thao tác trên lịch khám này!';
-	EŅD IF;
+-- Bước 1: Trừ tiên trong ví
+UPDATE Wallets SET balance = balance - p_amount WHERE patient_id = p_patient_id;
+
+-- Giả lập sự cổ hệ thông bất ngờ xảy ra tại đây (Cúp điện, rớt mạng ... )
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Lôi: Hệ thông gặp sự co mang đột ngot!';
+
+-- Bước 2: Giảm trừ công nợ (Lệnh này không kịp chạy)
+UPDATE Patient_Invoices SET total_due = total_due - p_amount WHERE patient_id = p_patient_id;
+END //
+
+DELIMITER :
+
+-- phân A
+-- trên mã nguồn cũ hệ thống sẽ trừ tiền ví nhưng gặp lệnh SIGNAL nhân tạo gây lỗi trước khi giảm nợ
+
+-- gọi
+call PayHospitalFee(1, 200000.00);
+-- kiểm tra
+select * from Wallets where patient_id = 1;
+select * from Patient_Invoices where patient_id = 1;
+
+-- giai thich việc dừng lại ở giữa chừng khiến dữ liệu bị mất tính nhất quán
+
+-- phan B
+-- xóa
+drop procedure if exists PayHospitalFee;
+
+-- viết lại 
+delimiter //
+create procedure PayHospitalFee (
+	in p_patient_id int,
+    in p_amount decimal(18,2)
+)
+begin 
+	declare exit handler for sqlexception 
+    begin 
+		rollback;
+        signal sqlstate '45000' set MESSAGE_TEXT = 'Lỗi hệ thống';
+	end;
+    
+    start transaction;
+		-- trừ tiền trong ví
+        update Wallets
+        set balance = balance - p_amount
+        where patient_id = p_patient_id and status = 'Active';
+        
+        -- giả lập hệ thống sự cố 
+        signal sqlstate '45000' set MESSAGE_TEXT = 'Lỗi hệ thống';
+        
+        -- xóa phần nợ
+        update Patient_Invoices
+        set total_due = total_due - p_amount
+        where patient_id = p_patient_id;
+        
+        commit;
+	end //
+    delimiter ;
+    
+-- Vận dụng cơ bản 2
+DELIMITER //
+
+CREATE PROCEDURE TransferBed(IN p_patient_id INT, IN p_new_bed_id INT)
+BEGIN
+-- Thao tác 1: Giải phóng giường cũ
+UPDATE Beds SET patient_id = NULL WHERE patient_id = p_patient_id;
+
+-- Thao tác 2: Gán giường mới
+UPDATE Beds SET patient_id = p_patient_id WHERE bed_id = p_new_bed_id;
 END //
 
 DELIMITER ;
 
+-- phần A
+-- phân tích: tính chất này yêu cầu tất cả các bước trong một giao dịch phải được thực hiện thành công trọn vẹn -> nếu có một bước thất bại thì toàn bộ giao dịch phải bị hủy bỏ để quay về trạng thái ban đầu.
 
--- phần A: Viết một câu lệnh UPDATE thử chuyển lịch khám có mã appointment_id = 104 từ trạng thái 'Pending' sang 'Completed' để quan sát lỗi do Trigger gây ra.
-update Appointments
-set status ='Completed'
-where appointment_id = 104;
+-- phần B 
+drop procedure if exists TransferBed;
 
--- việc dùng new sẽ kiểm tra giá trị đang định ghi vào;
-
--- phần B
--- xóa 
-drop trigger if exists PreventStatusRevert;
-
--- tạo mới 
+-- tạo mới
 delimiter //
-create trigger PreventStatusRevert
-before update on Appointments
-for each row
+create procedure TransferBed (
+	in p_patient_id int,
+    in p_new_bed_id int
+)
 begin 
-	-- kiểm tra trạng thái hiện tại
-    if OLD.status = 'Completed' then
-		signal sqlstate '45000'
-        set MESSAGE_TEXT = 'lỗi';
-	end if;
+	declare exit handler for sqlexception
+    begin
+		rollback;
+		signal sqlstate '45000' set message_text = 'Lỗi hệ thống';
+	end;
+    
+    start transaction; 
+		-- giải phóng giường cũ
+		update Beds
+		set patient_id = null
+		where patient_id = p_patient_id;
+        
+        -- thêm vào giường mới
+        update Beds
+        set patient_id = p_patient_id
+        where bed_id = p_new_bed_id;
+        
+	commit ;
 end //
+
 delimiter ;
